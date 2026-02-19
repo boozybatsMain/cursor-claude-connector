@@ -14,19 +14,21 @@ interface AnthropicMessage {
 }
 
 interface AnthropicContentBlock {
-  type: 'text' | 'tool_use'
+  type: 'text' | 'tool_use' | 'thinking'
   id?: string
   name?: string
   text?: string
+  thinking?: string
   input?: unknown
 }
 
-interface AnthropicStreamEvent {
+  interface AnthropicStreamEvent {
   type: string
   message?: AnthropicMessage
   content_block?: AnthropicContentBlock
   delta?: {
     text?: string
+    thinking?: string
     partial_json?: string
     stop_reason?: string
   }
@@ -128,10 +130,15 @@ interface MetricsData {
   output_tokens: number
   messageId: string | null
   openAIId: string | null
+  inThinking: boolean
+  hadThinking: boolean
+  answerStarted: boolean
+  thinkingBuffer: string
+  needsBullet: boolean
 }
 
 interface ProcessResult {
-  type: 'chunk' | 'done'
+  type: 'chunk' | 'done' | 'ping'
   data?: OpenAIStreamChunk
 }
 
@@ -154,6 +161,11 @@ export function createConverterState(): ConverterState {
       output_tokens: 0,
       messageId: null,
       openAIId: null,
+      inThinking: false,
+      hadThinking: false,
+      answerStarted: false,
+      thinkingBuffer: '',
+      needsBullet: true,
     },
   }
 }
@@ -197,7 +209,16 @@ export function convertNonStreamingResponse(
   // Process content blocks
   let textContent = ''
   for (const block of anthropicResponse.content || []) {
-    if (block.type === 'text') {
+    if (block.type === 'thinking' && block.thinking) {
+      const lines = block.thinking
+        .split(/\n+/)
+        .map((t: string) => t.trim())
+        .filter((t: string) => t.length > 0)
+        .map((t: string) => `*${t}*`)
+        .join('\n\n')
+      textContent += `🧠💭\n\n${lines}\n\n💤🧠\n\n---\n\n👉🏼 `
+      continue
+    } else if (block.type === 'text') {
       textContent += block.text
     } else if (block.type === 'tool_use' && block.id && block.name) {
       openAIResponse.choices[0].message.tool_calls.push({
@@ -243,15 +264,38 @@ export function processChunk(
           trimmedLine.replace(/^data: /, ''),
         )
 
-        // Skip certain event types that OpenAI doesn't use
-        if (data.type === 'ping' || data.type === 'content_block_stop') {
+        // Forward ping events as keepalive signals to prevent proxy/client timeouts
+        if (data.type === 'ping') {
+          results.push({ type: 'ping' })
           continue
         }
 
-        // Skip text content_block_start (we only care about tool_use blocks)
+        // Handle content_block_stop - close thinking if this was a thinking block
+        if (data.type === 'content_block_stop') {
+          if (state.metricsData.inThinking) {
+            state.metricsData.inThinking = false
+            // If needsBullet is true, italic was already closed by a newline
+            const closeItalic = state.metricsData.needsBullet ? '' : '*'
+            const closeChunk: OpenAIStreamChunk = {
+              id: state.metricsData.openAIId || 'chatcmpl-' + Date.now(),
+              object: 'chat.completion.chunk' as const,
+              created: Math.floor(Date.now() / 1000),
+              model: state.metricsData.model || 'claude-unknown',
+              choices: [{
+                index: 0,
+                delta: { content: closeItalic + '\n\n💤🧠\n\n---\n\n' },
+                finish_reason: null,
+              }],
+            }
+            results.push({ type: 'chunk', data: closeChunk })
+          }
+          continue
+        }
+
+        // Skip text and thinking content_block_start (we only care about tool_use blocks)
         if (
           data.type === 'content_block_start' &&
-          data.content_block?.type === 'text'
+          (data.content_block?.type === 'text' || data.content_block?.type === 'thinking')
         ) {
           continue
         }
@@ -267,6 +311,24 @@ export function processChunk(
             type: 'chunk',
             data: openAIChunk,
           })
+        }
+
+        // Fallback: close thinking if still open when message stops
+        if (data.type === 'message_stop' && state.metricsData.inThinking) {
+          state.metricsData.inThinking = false
+          const closeItalic = state.metricsData.needsBullet ? '' : '*'
+          const thinkingChunk: OpenAIStreamChunk = {
+            id: state.metricsData.openAIId || 'chatcmpl-' + Date.now(),
+            object: 'chat.completion.chunk' as const,
+            created: Math.floor(Date.now() / 1000),
+            model: state.metricsData.model || 'claude-unknown',
+            choices: [{
+              index: 0,
+              delta: { content: closeItalic + '\n\n💤🧠\n\n---\n\n' },
+              finish_reason: null,
+            }],
+          }
+          results.push({ type: 'chunk', data: thinkingChunk })
         }
 
         // Send usage chunk and [DONE] when message stops
@@ -521,7 +583,57 @@ function transformToOpenAI(
         )
       }
     }
+  } else if (data.type === 'content_block_delta' && data.delta?.thinking) {
+    // Stream thinking instantly with bullet dots, skip empty lines
+    let content = ''
+    if (!state.metricsData.inThinking) {
+      state.metricsData.inThinking = true
+      state.metricsData.hadThinking = true
+      state.metricsData.answerStarted = false
+      state.metricsData.needsBullet = true
+      content = '🧠💭\n\n'
+    }
+
+    const text = data.delta.thinking
+    let processed = ''
+    for (let i = 0; i < text.length; i++) {
+      if (text[i] === '\n') {
+        // Close italic, mark that next non-empty content needs a bullet
+        if (!state.metricsData.needsBullet) {
+          processed += '*'
+          state.metricsData.needsBullet = true
+        }
+      } else {
+        // Non-whitespace character - add bullet prefix if needed
+        if (state.metricsData.needsBullet && text[i].trim()) {
+          processed += '\n\n*'
+          state.metricsData.needsBullet = false
+        }
+        processed += text[i]
+      }
+    }
+
+    content += processed
+    if (content) {
+      openAIChunk = {
+        id: state.metricsData.openAIId || 'chatcmpl-' + Date.now(),
+        object: 'chat.completion.chunk' as const,
+        created: Math.floor(Date.now() / 1000),
+        model: state.metricsData.model || 'claude-unknown',
+        choices: [{
+          index: 0,
+          delta: { content },
+          finish_reason: null,
+        }],
+      }
+    }
   } else if (data.type === 'content_block_delta' && data.delta?.text) {
+    // Add 👉🏼 prefix on the first text chunk after thinking was shown
+    let prefix = ''
+    if (state.metricsData.hadThinking && !state.metricsData.answerStarted) {
+      state.metricsData.answerStarted = true
+      prefix = '👉🏼 '
+    }
     openAIChunk = {
       id: state.metricsData.openAIId || 'chatcmpl-' + Date.now(),
       object: 'chat.completion.chunk' as const,
@@ -530,7 +642,7 @@ function transformToOpenAI(
       choices: [
         {
           index: 0,
-          delta: { content: data.delta.text },
+          delta: { content: prefix + data.delta.text },
           finish_reason: null,
         },
       ],

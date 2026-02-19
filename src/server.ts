@@ -214,6 +214,16 @@ app.get('/v1/models', async (c: Context) => {
     // Sort models by created timestamp (newest first)
     models.sort((a, b) => b.created - a.created)
 
+    // Add alias models that map to real Anthropic models
+    for (const [alias] of Object.entries(MODEL_ALIASES)) {
+      models.unshift({
+        id: alias,
+        object: 'model' as const,
+        created: Math.floor(Date.now() / 1000),
+        owned_by: 'deepseek',
+      })
+    }
+
     const response_data: ModelsListResponse = {
       object: 'list',
       data: models,
@@ -229,26 +239,146 @@ app.get('/v1/models', async (c: Context) => {
   }
 })
 
+// Map of alias model names to actual Anthropic model IDs
+const MODEL_ALIASES: Record<string, string> = {
+  'deepseek-coder': 'claude-opus-4-6',
+}
+
+// Normalize model names from various formats to valid Anthropic model IDs
+function normalizeModelName(model: string): string {
+  const originalModel = model
+
+  // Check alias map first
+  const lowerModel = model.toLowerCase()
+  if (MODEL_ALIASES[lowerModel]) {
+    model = MODEL_ALIASES[lowerModel]
+    console.log(`Normalized model name: ${originalModel} -> ${model}`)
+    return model
+  }
+  
+  // Handle Cursor's format like "claude-4.6-opus-high" -> "claude-opus-4-6"
+  // Pattern: claude-{version}-{family}-{variant}
+  const cursorPattern = /^claude-(\d+(?:\.\d+)?)-(\w+)(?:-\w+)?$/i
+  const match = model.match(cursorPattern)
+  if (match) {
+    const version = match[1].replace('.', '-') // "4.6" -> "4-6"
+    const family = match[2].toLowerCase() // "opus", "sonnet", "haiku"
+    model = `claude-${family}-${version}`
+  }
+  
+  // Also handle dots in version: "claude-opus-4.6" -> "claude-opus-4-6"
+  model = model.replace(/claude-(\w+)-(\d+)\.(\d+)/i, 'claude-$1-$2-$3')
+  
+  if (model !== originalModel) {
+    console.log(`Normalized model name: ${originalModel} -> ${model}`)
+  }
+  
+  return model
+}
+
 const messagesFn = async (c: Context) => {
   let headers: Record<string, string> = c.req.header() as Record<string, string>
   headers.host = 'api.anthropic.com'
   const body: AnthropicRequestBody = await c.req.json()
   const isStreaming = body.stream === true
+  
+  // Normalize model name to valid Anthropic format
+  body.model = normalizeModelName(body.model)
 
-  const apiKey = c.req.header('authorization')?.split(' ')?.[1]
-  if (apiKey && apiKey !== process.env.API_KEY) {
-    return c.json(
-      {
-        error: 'Authentication required',
-        message: 'Please authenticate use the API key from the .env file',
-      },
-      401,
-    )
+  // Only check API key if API_KEY env var is set and not empty/placeholder
+  const envApiKey = process.env.API_KEY
+  if (envApiKey && envApiKey !== '' && envApiKey !== '-' && envApiKey !== '_') {
+    const apiKey = c.req.header('authorization')?.split(' ')?.[1]
+    if (apiKey !== envApiKey) {
+      return c.json(
+        {
+          error: 'Authentication required',
+          message: 'API key does not match. Check your Vercel API_KEY environment variable.',
+        },
+        401,
+      )
+    }
   }
 
   // Bypass cursor enable openai key check
   if (isCursorKeyCheck(body)) {
     return c.json(createCursorBypassResponse())
+  }
+
+  // Remove OpenAI-specific parameters that Claude doesn't accept
+  delete (body as any).stream_options
+  delete (body as any).frequency_penalty
+  delete (body as any).presence_penalty
+  delete (body as any).logit_bias
+  delete (body as any).logprobs
+  delete (body as any).top_logprobs
+  delete (body as any).n
+  delete (body as any).user
+  delete (body as any).response_format
+
+  // Convert OpenAI tool_choice format to Anthropic format
+  if ((body as any).tool_choice !== undefined) {
+    const tc = (body as any).tool_choice
+    if (tc === 'auto') {
+      (body as any).tool_choice = { type: 'auto' }
+    } else if (tc === 'none') {
+      delete (body as any).tool_choice
+    } else if (tc === 'required') {
+      (body as any).tool_choice = { type: 'any' }
+    } else if (tc?.type === 'function' && tc?.function?.name) {
+      (body as any).tool_choice = { type: 'tool', name: tc.function.name }
+    }
+  }
+
+  // Convert OpenAI-format tools to Anthropic format
+  if ((body as any).tools) {
+    (body as any).tools = (body as any).tools
+      .map((tool: any) => {
+        if (tool.type === 'function' && tool.function) {
+          return {
+            name: tool.function.name,
+            description: tool.function.description || '',
+            input_schema: tool.function.parameters || { type: 'object', properties: {} },
+          }
+        }
+        return tool
+      })
+  }
+
+  // Convert OpenAI-format messages to Anthropic format
+  if (body.messages) {
+    const convertedMessages: any[] = []
+    for (const msg of body.messages) {
+      if (msg.role === 'assistant' && msg.tool_calls) {
+        const content: any[] = []
+        if (msg.content) {
+          content.push({ type: 'text', text: msg.content })
+        }
+        for (const tc of msg.tool_calls) {
+          content.push({
+            type: 'tool_use',
+            id: tc.id,
+            name: tc.function?.name || '',
+            input: typeof tc.function?.arguments === 'string'
+              ? JSON.parse(tc.function.arguments || '{}')
+              : (tc.function?.arguments || {}),
+          })
+        }
+        convertedMessages.push({ role: 'assistant', content })
+      } else if (msg.role === 'tool') {
+        convertedMessages.push({
+          role: 'user',
+          content: [{
+            type: 'tool_result',
+            tool_use_id: msg.tool_call_id,
+            content: msg.content || '',
+          }],
+        })
+      } else {
+        convertedMessages.push(msg)
+      }
+    }
+    body.messages = convertedMessages
   }
 
   try {
@@ -278,10 +408,25 @@ const messagesFn = async (c: Context) => {
       }
 
       if (body.model.includes('opus')) {
-        body.max_tokens = 32_000
+        body.max_tokens = 128_000
       }
       if (body.model.includes('sonnet')) {
         body.max_tokens = 64_000
+      }
+
+      // Enable extended thinking
+      // Opus 4.6+ requires adaptive thinking (budget_tokens is deprecated)
+      if (body.model.includes('opus-4-6')) {
+        body.thinking = {
+          type: 'adaptive',
+        }
+      } else {
+        // Older models use budget_tokens
+        const maxTokens = (body.max_tokens as number) || 32000
+        body.thinking = {
+          type: 'enabled',
+          budget_tokens: maxTokens > 16000 ? 16000 : maxTokens - 1000,
+        }
       }
     }
 
@@ -298,11 +443,18 @@ const messagesFn = async (c: Context) => {
       )
     }
 
+    // When thinking is enabled, remove temperature (not supported with thinking)
+    if (body.thinking) {
+      delete (body as any).temperature
+      delete (body as any).top_p
+      delete (body as any).top_k
+    }
+
     headers = {
       'content-type': 'application/json',
       authorization: `Bearer ${oauthToken}`,
       'anthropic-beta':
-        'oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14',
+        'oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14',
       'anthropic-version': '2023-06-01',
       'user-agent': '@anthropic-ai/sdk 1.2.12 node/22.13.1',
       accept: isStreaming ? 'text/event-stream' : 'application/json',
@@ -323,6 +475,7 @@ const messagesFn = async (c: Context) => {
       method: 'POST',
       headers,
       body: JSON.stringify(body),
+      signal: c.req.raw.signal,
     })
 
     if (!response.ok) {
@@ -379,7 +532,10 @@ const messagesFn = async (c: Context) => {
               const results = processChunk(converterState, chunk, enableLogging)
 
               for (const result of results) {
-                if (result.type === 'chunk') {
+                if (result.type === 'ping') {
+                  // Forward as SSE comment to keep connection alive during long thinking
+                  await stream.write(': ping\n\n')
+                } else if (result.type === 'chunk') {
                   const dataToSend = `data: ${JSON.stringify(result.data)}\n\n`
                   if (enableLogging) {
                     console.log('✅ [SENDING] OpenAI Chunk:', dataToSend)
@@ -439,4 +595,19 @@ const port = process.env.PORT || 9095
 // Export app for Vercel
 export default app
 
-// Server is started differently for local development vs Vercel
+// Start server for local development with extended timeouts for long thinking
+if (process.env.NODE_ENV !== 'production') {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { serve } = require('@hono/node-server') as { serve: Function }
+  const server = serve({
+    fetch: app.fetch,
+    port: Number(port),
+  })
+
+  const httpServer = server as import('node:http').Server
+  httpServer.requestTimeout = 0
+  httpServer.headersTimeout = 0
+  httpServer.timeout = 0
+
+  console.log(`🚀 Server running on http://localhost:${port}`)
+}
